@@ -286,6 +286,8 @@ class TransactionPattern(BaseModel):
     amount_condition: AmountCondition | None = None
     fields: dict[str, str] | None = None  # Field name -> pattern for matching
     fields_regex: bool = False  # If True, field patterns are treated as regex
+    counterparty: str | None = None  # Match "other" account: to_account for expense, from_account for income
+    counterparty_regex: bool = False  # If True, counterparty is treated as regex
     account: str | None = None  # Target account (single), mutually exclusive with splits
     splits: list[AccountSplit] | None = None  # Split across multiple accounts
     shared_with: list[SharedExpense] | None = None  # Track shared expenses with others
@@ -296,8 +298,14 @@ class TransactionPattern(BaseModel):
     def validate_pattern(self):
         """Validate pattern configuration."""
         # Must have at least one matching condition
-        if self.narration is None and self.amount_condition is None and self.fields is None:
-            raise ValueError("At least one of narration, amount_condition, or fields must be specified")
+        has_condition = (
+            self.narration is not None
+            or self.amount_condition is not None
+            or self.fields is not None
+            or self.counterparty is not None
+        )
+        if not has_condition:
+            raise ValueError("At least one of narration, amount_condition, fields, or counterparty must be specified")
 
         # Must have exactly one of account or splits
         if self.account is None and self.splits is None:
@@ -357,6 +365,17 @@ class TransactionPattern(BaseModel):
                 compiled[field_name] = re.compile(re.escape(pattern))
         return compiled
 
+    @cached_property
+    def _compiled_counterparty(self) -> re.Pattern | None:
+        """Lazily compile and cache the regex pattern for counterparty matching."""
+        if self.counterparty is None:
+            return None
+
+        if self.counterparty_regex:
+            return re.compile(self.counterparty)
+        # For non-regex, escape special characters for literal matching
+        return re.compile(re.escape(self.counterparty))
+
     def matches(
         self,
         narration: str,
@@ -392,6 +411,16 @@ class TransactionPattern(BaseModel):
                 field_value = fields.get(field_name, "")
                 if pattern.search(field_value) is None:
                     return False
+
+        # Check counterparty condition (direction-aware field matching)
+        if self.counterparty is not None:
+            if fields is None or self._compiled_counterparty is None:
+                return False
+            # For expenses (amount < 0), check to_account; for income, check from_account
+            field_to_check = "to_account" if amount < 0 else "from_account"
+            field_value = fields.get(field_to_check, "")
+            if self._compiled_counterparty.search(field_value) is None:
+                return False
 
         return True
 
@@ -825,6 +854,71 @@ def field(**kwargs: str) -> _FieldBuilder:
     return _FieldBuilder(kwargs)
 
 
+class _CounterpartyBuilder:
+    """Builder for counterparty-based patterns.
+
+    Created by counterparty(), matches against the "other" account based on
+    transaction direction (to_account for expenses, from_account for income).
+    """
+
+    def __init__(self, pattern: str, is_regex: bool = False):
+        self._pattern = pattern
+        self._is_regex = is_regex
+
+    @property
+    def regex(self) -> "_CounterpartyBuilder":
+        """Treat the pattern as a regular expression."""
+        return _CounterpartyBuilder(self._pattern, is_regex=True)
+
+    def __rshift__(self, target: str | SplitSpec) -> _PatternResult:
+        """Create pattern with >> operator."""
+        if isinstance(target, str):
+            pattern = TransactionPattern(
+                counterparty=self._pattern,
+                counterparty_regex=self._is_regex,
+                account=target,
+            )
+            return _PatternResult(pattern)
+        elif isinstance(target, list):
+            splits = [
+                AccountSplit(account=acct, percentage=Decimal(str(pct)))
+                for acct, pct in target
+            ]
+            pattern = TransactionPattern(
+                counterparty=self._pattern,
+                counterparty_regex=self._is_regex,
+                splits=splits,
+            )
+            return _PatternResult(pattern)
+        else:
+            raise TypeError(f">> expects str or list of (account, pct) tuples, got {type(target)}")
+
+
+def counterparty(pattern: str) -> _CounterpartyBuilder:
+    """Start building a counterparty-based pattern.
+
+    Matches against the "other" account in a transfer based on direction:
+    - For expenses (amount < 0): matches against to_account
+    - For income (amount > 0): matches against from_account
+
+    This simplifies mapping known account numbers to Beancount accounts.
+
+    Examples:
+        # Map a savings account number to its Beancount account
+        counterparty("98712345678") >> "Assets:Savings"
+
+        # Regex for multiple related accounts
+        counterparty(r"987123456\\d{2}").regex >> "Assets:Savings"
+
+    Args:
+        pattern: The account number pattern to match
+
+    Returns:
+        A builder that can be finalized with >>
+    """
+    return _CounterpartyBuilder(pattern)
+
+
 # =============================================================================
 # Classification Result
 # =============================================================================
@@ -915,6 +1009,8 @@ class TransactionClassifier:
         default_split_percentage: Decimal | None = None,
         *,
         default: str | None = None,  # Alias for default_account (shorter)
+        default_expense: str | None = None,  # Default for expenses (amount < 0)
+        default_income: str | None = None,  # Default for income (amount > 0)
     ):
         """Initialize the classifier with patterns and optional defaults.
 
@@ -925,6 +1021,10 @@ class TransactionClassifier:
             default_account: Account for unmatched transactions. When set,
                            unmatched transactions go 100% to this account.
             default: Alias for default_account (use whichever you prefer).
+            default_expense: Default account for unmatched expenses (amount < 0).
+                           Takes precedence over default_account for expenses.
+            default_income: Default account for unmatched income (amount > 0).
+                           Takes precedence over default_account for income.
             default_split_percentage: When set (0-100), matched transactions are
                            split: (100 - this value)% to matched account(s),
                            this value % to default_account. Requires default_account.
@@ -932,11 +1032,15 @@ class TransactionClassifier:
         """
         self.patterns = _normalize_patterns(patterns)
         self.default_account = default_account or default
+        self.default_expense = default_expense
+        self.default_income = default_income
         self.default_split_percentage = default_split_percentage
 
-        # Validate: default_split_percentage requires default_account
-        if default_split_percentage is not None and self.default_account is None:
-            raise ValueError("default_split_percentage requires default_account to be set")
+        # Validate: default_split_percentage requires some default
+        if default_split_percentage is not None:
+            has_default = self.default_account or self.default_expense or self.default_income
+            if not has_default:
+                raise ValueError("default_split_percentage requires a default account to be set")
 
     def classify(
         self,
@@ -972,31 +1076,49 @@ class TransactionClassifier:
 
             # Apply default_split_percentage if configured
             if self.default_split_percentage is not None:
-                # Scale down the matched splits
-                scale_factor = (Decimal("100") - self.default_split_percentage) / Decimal("100")
-                scaled_splits = [
-                    AccountSplit(
-                        account=s.account,
-                        percentage=s.percentage * scale_factor
-                    )
-                    for s in splits
-                ]
-                # Add remainder to default_account
-                scaled_splits.append(AccountSplit(
-                    account=self.default_account,
-                    percentage=self.default_split_percentage
-                ))
-                return ClassificationResult(splits=scaled_splits, shared_with=shared_with)
+                default = self._get_default_for_amount(amount)
+                if default:
+                    # Scale down the matched splits
+                    scale_factor = (Decimal("100") - self.default_split_percentage) / Decimal("100")
+                    scaled_splits = [
+                        AccountSplit(
+                            account=s.account,
+                            percentage=s.percentage * scale_factor
+                        )
+                        for s in splits
+                    ]
+                    # Add remainder to default account
+                    scaled_splits.append(AccountSplit(
+                        account=default,
+                        percentage=self.default_split_percentage
+                    ))
+                    return ClassificationResult(splits=scaled_splits, shared_with=shared_with)
 
             return ClassificationResult(splits=splits, shared_with=shared_with)
 
-        # No match - use default_account if configured
-        if self.default_account is not None:
+        # No match - use direction-aware defaults if configured
+        default = self._get_default_for_amount(amount)
+        if default is not None:
             return ClassificationResult(
-                splits=[AccountSplit(account=self.default_account, percentage=Decimal("100"))]
+                splits=[AccountSplit(account=default, percentage=Decimal("100"))]
             )
 
         return None
+
+    def _get_default_for_amount(self, amount: Decimal) -> str | None:
+        """Get the appropriate default account based on transaction direction.
+
+        Args:
+            amount: The transaction amount (negative = expense, positive = income)
+
+        Returns:
+            The default account to use, or None if no default configured.
+        """
+        if amount < 0 and self.default_expense:
+            return self.default_expense
+        if amount > 0 and self.default_income:
+            return self.default_income
+        return self.default_account
 
     def add_balancing_posting(
         self,
@@ -1099,48 +1221,42 @@ class ClassifierMixin:
     categorization based on patterns.
 
     Your importer class must have a `transaction_patterns` attribute
-    (list of patterns). Optionally, you can also set `default_account`
-    and `default_split_percentage` attributes.
+    (list of patterns). Optionally, set default account(s) for unmatched
+    transactions.
 
-    For field-based matching, override the `get_fields()` method to extract
-    fields from your source data format.
+    For field-based matching (counterparty, etc.), override get_fields().
 
-    Example with fluent API:
-        from beancount_classifier import match, when, amount, ClassifierMixin
+    Attributes (set on your importer class):
+        transaction_patterns: List of patterns for matching.
+        default_account: Fallback for all unmatched transactions.
+        default_expense: Fallback for unmatched expenses (amount < 0).
+        default_income: Fallback for unmatched income (amount > 0).
+        default_split_percentage: Split matched transactions with default.
 
-        class MyImporter(ClassifierMixin, beangulp.Importer):
+    Example with direction-aware defaults:
+        from beancount_classifier import match, counterparty, ClassifierMixin
+
+        class MyImporter(ClassifierMixin, csvbase.Importer):
             def __init__(self, config):
                 self.transaction_patterns = [
                     match("SPOTIFY") >> "Expenses:Music",
-                    match(r"REMA\\s*1000").regex >> "Expenses:Groceries",
-                    when(amount < 50) >> "Expenses:PettyCash",
+                    counterparty("98712345678") >> "Assets:Savings",
                 ]
-                self.default_account = "Expenses:Uncategorized"
+                self.default_expense = "Expenses:Uncategorized"
+                self.default_income = "Income:Uncategorized"
 
-    Example with traditional API:
-        class MyImporter(ClassifierMixin, beangulp.Importer):
-            def __init__(self, config):
-                self.transaction_patterns = config.transaction_patterns
-                self.default_account = config.default_account
-                self.default_split_percentage = config.default_split_percentage
-                # ... rest of your setup
-
-            def extract(self, filepath, existing):
-                # Your extraction logic
-                # finalize() is provided by the mixin
-                ...
-
-            # Optional: override to enable field-based matching
             def get_fields(self, row) -> dict[str, str] | None:
                 return {
+                    "from_account": row.from_account,
                     "to_account": row.to_account,
-                    "transaction_type": row.type,
                 }
     """
 
     # These attributes should be set by the importer class
     transaction_patterns: list[PatternInput]
     default_account: str | None = None
+    default_expense: str | None = None  # Default for expenses (amount < 0)
+    default_income: str | None = None   # Default for income (amount > 0)
     default_split_percentage: Decimal | None = None
 
     def get_fields(self, row: Any) -> dict[str, str] | None:
@@ -1176,16 +1292,21 @@ class ClassifierMixin:
 
         # Get optional attributes with defaults
         default_account = getattr(self, 'default_account', None)
+        default_expense = getattr(self, 'default_expense', None)
+        default_income = getattr(self, 'default_income', None)
         default_split_percentage = getattr(self, 'default_split_percentage', None)
         patterns = getattr(self, 'transaction_patterns', [])
 
         # If no patterns and no default, return unchanged
-        if not patterns and default_account is None:
+        has_default = default_account or default_expense or default_income
+        if not patterns and not has_default:
             return txn
 
         classifier = TransactionClassifier(
             patterns,
             default_account=default_account,
+            default_expense=default_expense,
+            default_income=default_income,
             default_split_percentage=default_split_percentage,
         )
         narration = txn.narration or ""

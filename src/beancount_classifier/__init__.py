@@ -30,6 +30,7 @@ from beancount_classifier.classify import (
     when,
     field,
     shared,
+    counterparty,
     # Mixin for importers
     ClassifierMixin,
 )
@@ -49,6 +50,7 @@ __all__ = [
     "when",
     "field",
     "shared",
+    "counterparty",
     # Mixin for importers
     "ClassifierMixin",
 ]
