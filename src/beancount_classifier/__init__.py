@@ -34,6 +34,12 @@ from beancount_classifier.classify import (
     # Mixin for importers
     ClassifierMixin,
 )
+from beancount_classifier.import_fingerprints import (
+    IMPORT_FINGERPRINT_META_KEY,
+    ImportFingerprintTracker,
+    entry_import_fingerprint,
+    fingerprint,
+)
 
 __all__ = [
     # Core classes
@@ -53,4 +59,9 @@ __all__ = [
     "counterparty",
     # Mixin for importers
     "ClassifierMixin",
+    # Import fingerprint helpers
+    "IMPORT_FINGERPRINT_META_KEY",
+    "ImportFingerprintTracker",
+    "entry_import_fingerprint",
+    "fingerprint",
 ]
